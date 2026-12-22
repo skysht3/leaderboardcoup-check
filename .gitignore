@@ -1,0 +1,14 @@
+# Downloaded third-party IOC datasets and local investigation outputs
+/data/
+/reports/
+*.csv
+*.json
+*.jsonl
+*.log
+*.zip
+
+# Python and local environments
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
