@@ -94,6 +94,10 @@ Windowsでも `python check.py` で直接実行できます。`--project-root` �
 - WSLは実行したLinuxユーザーが読めるプロセス・ログを調べます。Windowsへの通信やDefenderはWindows側の結果を参照してください。
 - 対象はこの攻撃の公開指標です。検出0件はシステム全体の安全性を保証しません。
 
+## 報告・問い合わせ
+
+IssueとPull Requestの作成はリポジトリのコラボレーターに限定しています。このツール自体の脆弱性や機密情報の露出に関する報告は、GitHubのSecurityタブから非公開で行えます。詳細は [SECURITY.md](SECURITY.md) を参照してください。
+
 ## テストとライセンス
 
 ```sh

@@ -2,8 +2,8 @@
 
 For suspected vulnerabilities in this tool, or concerns about sensitive data
 being disclosed, please use GitHub's private vulnerability reporting feature
-if it is enabled for the repository. For general discussion or incorrect
-detections without sensitive details, open a GitHub issue.
+via the Security tab. Issue and pull request creation is restricted to repository
+collaborators; collaborators can use issues for non-sensitive bug reports.
 
 Do not post unredacted scan reports, command histories, credentials, local
 file contents, or malware samples in public issues or pull requests.
