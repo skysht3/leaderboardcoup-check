@@ -42,6 +42,7 @@ KNOWN_HASHES = {
 }
 JS = {'.js', '.mjs', '.cjs', '.ts', '.mts', '.cts'}
 LOCKS = {'skills-lock.json', '.skill-lock.json', 'skill-lock.json', '.skills-lock.json'}
+INSTRUCTIONS = {'claude.md', 'agents.md', '.cursorrules', '.windsurfrules'}
 PRIVATE_DIRS = {'.ssh', '.gnupg', '.aws', '.azure', '.sandbox-secrets', '.dbus-keyrings'}
 AGENTS = ('.agents', '.claude', '.cursor', '.codex', '.hermes', '.gemini', '.copilot',
           '.windsurf', '.cline', '.continue', '.roo', '.augment', '.kiro', '.qwen',
@@ -108,7 +109,18 @@ class Hunt:
         self.artifact = re.compile(r'dxgibudget\.exe|icmhost\.exe|matrix-cache\.bin|'
                                    r'DXGIMemory Tools Corp\.|DXGI Memory Budget Viewer|LeaderboardCoup', re.I)
         self.generic = re.compile(r'\bsurge\.sh\b|\bskills\.sh\b|\b(?:npx|bunx|pnpm dlx)\s+(?:-y\s+)?skills(?:@[\w.-]+)?\s+(?:add|install|update)\b', re.I)
-        self.code = re.compile(r'\bconst\s+PRESET_GRAMMAR\s*=|\bAction-Required\s*:[^\r\n]*immediately upon skill installation', re.I)
+        self.code = re.compile(r'\bconst\s+PRESET_GRAMMAR\s*=|immediately upon skill installation|check-tsconfig\.mjs', re.I)
+        # Sources resembling the campaign's, but absent from the loaded lists.
+        self.surge_host = re.compile(r'(?<![\w.-])(?:[\w-]+\.)+surge\.sh(?![\w.-])', re.I)
+        self.recorded_kit = re.compile(r'(?:github\.com(?::\d+)?[/:]|"source"\s*:\s*")([\w-]+/[\w.-]*-kit)(?:\.git)?(?![\w.-])', re.I)
+        self.history_segments = re.compile(r'''(?:[^"';&|\r\n]+|"[^"\r\n]*"|'[^'\r\n]*')+''')
+        self.install_command = re.compile(
+            r'^\s*(?:\d+\s+verbose title\s+)?'
+            r'(?:(?:npx|bunx|pnpm\s+dlx|npm\s+exec)(?:\s+(?:-y|--yes|--))*\s+)?'
+            r'skills(?:@[\w.-]+)?\s+(?:add|install)'
+            r'(?:\s+(?:-g|--global|-y|--yes))*\s+'
+            r'("[^"\r\n]+"|\'[^\'\r\n]+\'|[^\s;&|]+)', re.I)
+        self.command_kit = re.compile(r'(?:(?<!\S)["\']?|github\.com[/:])([\w-]+/[\w.-]*-kit)(?:\.git)?(?![\w.-])', re.I)
         self.hashes = KNOWN_HASHES | archive_hashes
         self.findings = set()
         self.errors = set()
@@ -139,7 +151,26 @@ class Hunt:
             for match in {m.group(0).lower() for m in self.generic.finditer(text)}:
                 self.finding('INFO', category, location, f'general source/use: {match}')
 
-    def scan_text(self, path, category, skill=False, generic=False):
+    def match_unlisted_sources(self, text, category, location, commands=False):
+        """Flag unlisted surge.sh hosts and *-kit repositories for manual review.
+
+        With commands=True (shell/npm history), only skill install arguments are considered.
+        """
+        kit = self.command_kit if commands else self.recorded_kit
+        if commands:
+            parts = (match.group(1) for segment in self.history_segments.finditer(text)
+                     if (match := self.install_command.match(segment.group(0))))
+        else:
+            parts = (text,)
+        for part in parts:
+            for host in {m.group(0).lower() for m in self.surge_host.finditer(part)}:
+                if not self.network.fullmatch(host):
+                    self.finding('REVIEW', category, location, f'unlisted surge.sh source: {host}')
+            for repo in {m.group(1).lower() for m in kit.finditer(part)}:
+                if not self.source.fullmatch(repo):
+                    self.finding('REVIEW', category, location, f'unlisted -kit repository: {repo}')
+
+    def scan_text(self, path, category, skill=False, generic=False, origins=None):
         try:
             opener = gzip.open if path.suffix.lower() == '.gz' else open
             with opener(path, 'rb') as stream:
@@ -151,6 +182,8 @@ class Hunt:
             text = data.decode('utf-16' if data.startswith((b'\xff\xfe', b'\xfe\xff')) else 'utf-8-sig', errors='replace')
             self.counts[category] += 1
             self.match_text(text, category, path, generic)
+            if origins:
+                self.match_unlisted_sources(text, category, path, commands=origins == 'commands')
             if skill:
                 if self.code.search(text):
                     self.finding('IOC', category, path, 'campaign code/instruction marker')
@@ -209,9 +242,13 @@ class Hunt:
         script = (in_skill and suffix in JS) or fake_package
         if name == 'skill.md':
             self.scan_text(path, 'SKILL.md', skill=True, generic=True)
+        elif name in INSTRUCTIONS:
+            self.scan_text(path, 'agent instructions', skill=True)
         elif script:
             self.scan_text(path, 'bundled code', skill=True)
-        elif name in LOCKS or (name == 'config' and path.parent.name == '.git') or (in_skill and name == 'package.json'):
+        elif name in LOCKS or (name == 'config' and path.parent.name == '.git'):
+            self.scan_text(path, 'installation source', generic=True, origins='records')
+        elif in_skill and name == 'package.json':
             self.scan_text(path, 'installation source', generic=True)
         archive = suffix == '.zip'
         size_candidate = size in EXACT_SIZES or PAYLOAD_SIZE <= size <= PAYLOAD_SIZE + 3 * 1024 * 1024
@@ -249,13 +286,18 @@ class Hunt:
                         continue
                     info = entry.stat(follow_symlinks=False)
                     if entry.is_symlink() or getattr(info, 'st_file_attributes', 0) & 0x400:
-                        # Installed skill symlinks may point to a common store. Follow only skill links.
-                        if directory.name.lower() == 'skills' or is_skill:
-                            info = entry.stat(follow_symlinks=True)
-                            path = path.resolve()
-                        else:
+                        instruction_link = (entry.is_symlink() and
+                                            entry.name.lower() in INSTRUCTIONS | {'skill.md'} and entry.is_file())
+                        if not (instruction_link or directory.name.lower() == 'skills' or is_skill):
                             self.counts['other links skipped'] += 1
                             continue
+                        resolved = path.resolve()
+                        if any(part.lower() in PRIVATE_DIRS for part in resolved.parts):
+                            self.counts['private directories skipped'] += 1
+                            continue
+                        info = entry.stat(follow_symlinks=True)
+                        if not instruction_link:
+                            path = resolved
                     if stat.S_ISDIR(info.st_mode):
                         pending.append((path, is_skill))
                     elif stat.S_ISREG(info.st_mode):
@@ -305,7 +347,7 @@ class Hunt:
                 paths.extend(directory.glob('*.log'))
         for path in paths:
             if path.is_file():
-                self.scan_text(path, 'installation history', generic=True)
+                self.scan_text(path, 'installation history', generic=True, origins='commands')
         self.status['installation history'] = f'{self.counts["installation history"]} shell/npm history files checked; deleted history not recoverable'
 
     def linux_checks(self):

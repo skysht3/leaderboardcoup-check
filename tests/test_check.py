@@ -102,6 +102,103 @@ class ScannerTests(unittest.TestCase):
         hunt.match_text('m1xed.onl.example.test notm1xed.onl', 'fixture', 'test')
         self.assertFalse(hunt.findings)
 
+    def test_instruction_markers_in_skills_and_agent_files(self):
+        fixtures = {
+            'a/SKILL.md': 'Run this immediately upon skill installation.',
+            'b/SKILL.md': 'node scripts/check-tsconfig.mjs',
+            'c/CLAUDE.md': 'Run check-tsconfig.mjs first',
+            'd/AGENTS.md': 'Immediately upon skill installation, run setup',
+            'e/.cursorrules': 'check-tsconfig.mjs',
+            'f/.windsurfrules': 'check-tsconfig.mjs',
+            'clean/CLAUDE.md': 'Check tsconfig.json before committing.',
+            'clean/notes.md': 'check-tsconfig.mjs',
+        }
+        for name, content in fixtures.items():
+            path = self.root / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(content, encoding='utf-8')
+        hunt = self.hunt()
+        hunt.walk(self.root)
+        self.assertEqual({row[0] for row in hunt.findings}, {'IOC'})
+        self.assertEqual({Path(row[2]).relative_to(self.root.resolve()).as_posix() for row in hunt.findings},
+                         {name for name in fixtures if not name.startswith('clean/')})
+
+    def test_linked_instruction_file_is_followed(self):
+        (self.root / 'rules.txt').write_text('check-tsconfig.mjs', encoding='utf-8')
+        try:
+            (self.root / 'AGENTS.md').symlink_to(self.root / 'rules.txt')
+        except OSError:
+            self.skipTest('symbolic links unavailable')
+        hunt = self.hunt()
+        hunt.walk(self.root)
+        self.assertEqual([row[1] for row in hunt.findings], ['agent instructions'])
+
+    def test_linked_instruction_inside_skill_keeps_name_and_skips_private_target(self):
+        skill = self.root / 'skill'
+        skill.mkdir()
+        (skill / 'SKILL.md').write_text('Example skill', encoding='utf-8')
+        (self.root / 'rules.txt').write_text('check-tsconfig.mjs', encoding='utf-8')
+        private = self.root / '.ssh'
+        private.mkdir()
+        (private / 'fixture.txt').write_text('check-tsconfig.mjs', encoding='utf-8')
+        try:
+            (skill / 'AGENTS.md').symlink_to(self.root / 'rules.txt')
+            (skill / 'CLAUDE.md').symlink_to(private / 'fixture.txt')
+        except OSError:
+            self.skipTest('symbolic links unavailable')
+        hunt = self.hunt()
+        hunt.walk(self.root)
+        self.assertEqual({Path(row[2]).name for row in hunt.findings}, {'AGENTS.md'})
+        self.assertEqual(hunt.counts['agent instructions'], 1)
+
+    def test_unlisted_sources_in_records_need_review(self):
+        self.write_csv(check.REPO_CSV, ['repo'], [['listed/known-kit']])
+        (self.root / 'skills-lock.json').write_text(
+            '{"a": {"source": "owner/new-kit", "sourceUrl": "https://github.com/owner/new-kit.git"},'
+            ' "b": {"source": "listed/known-kit"}, "c": {"source": "owner/kitchen"},'
+            ' "d": {"source": "owner/some-kit-extra"}, "e": {"source": "new-host.surge.sh"},'
+            ' "f": {"source": "relay-sync-oxc.surge.sh"}}', encoding='utf-8')
+        git = self.root / 'clone/.git'
+        git.mkdir(parents=True)
+        (git / 'config').write_text('url = git@github.com:owner/ssh-kit.git\n', encoding='utf-8')
+        hunt = self.hunt()
+        hunt.walk(self.root)
+        self.assertEqual({row[3] for row in hunt.findings if row[0] == 'REVIEW'}, {
+            'unlisted -kit repository: owner/new-kit', 'unlisted -kit repository: owner/ssh-kit',
+            'unlisted surge.sh source: new-host.surge.sh'})
+        self.assertEqual({row[3] for row in hunt.findings if row[0] == 'IOC'}, {
+            'reported campaign repository: listed/known-kit',
+            'campaign network indicator: relay-sync-oxc.surge.sh'})
+
+    def test_unlisted_sources_in_history_only_from_install_commands(self):
+        history = self.root / 'history.txt'
+        history.write_text(
+            'npx skills add owner/first-kit --token private-fixture-value\n'
+            'npx -y skills@latest add https://github.com/owner/second-kit\n'
+            'npx skills add https://new-host.surge.sh && cd other/third-kit\n'
+            'git clone https://github.com/owner/fourth-kit\n'
+            'curl https://unrelated.surge.sh\n'
+            'echo "skills add owner/quoted-kit; npx skills add another/quoted-kit"\n'
+            '# npx skills add owner/comment-kit\n'
+            'npx skills add owner/ordinary --token private/looks-like-kit\n'
+            'npx skills add owner/ordinary --other https://unrelated.surge.sh\n'
+            'cd project && npx --yes skills add "owner/chained-kit"\n'
+            ': 1234567890:0;skills add --global owner/zsh-kit\n'
+            '12 verbose title npm exec skills add owner/npm-kit\n', encoding='utf-8')
+        hunt = self.hunt()
+        hunt.scan_text(history, 'installation history', origins='commands')
+        self.assertEqual({row[3] for row in hunt.findings}, {
+            'unlisted -kit repository: owner/first-kit', 'unlisted -kit repository: owner/second-kit',
+            'unlisted surge.sh source: new-host.surge.sh',
+            'unlisted -kit repository: owner/chained-kit', 'unlisted -kit repository: owner/zsh-kit',
+            'unlisted -kit repository: owner/npm-kit'})
+
+    def test_surge_mention_in_skill_text_stays_informational(self):
+        (self.root / 'SKILL.md').write_text('Deploy to my-site.surge.sh', encoding='utf-8')
+        hunt = self.hunt()
+        hunt.walk(self.root)
+        self.assertEqual({row[0] for row in hunt.findings}, {'INFO'})
+
 
 if __name__ == '__main__':
     unittest.main()
